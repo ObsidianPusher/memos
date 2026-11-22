@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 	"unicode"
@@ -32,7 +33,8 @@ const (
 )
 
 var (
-	privateCIDRs = mustParseCIDRs(
+	clashBuiltinPolicies = []string{"DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"}
+	privateCIDRs         = mustParseCIDRs(
 		"0.0.0.0/8",
 		"100.64.0.0/10",
 		"198.18.0.0/15",
@@ -553,14 +555,17 @@ func (s *APIV1Service) writeClashSubscriptionCache(id string, content []byte) er
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
 		return err
 	}
-	tmpPath := cachePath + ".tmp"
-	if err := os.WriteFile(tmpPath, content, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(cachePath), ".subscription-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, cachePath); err != nil {
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(content)
+	closeErr := tmp.Close()
+	if err := stderrors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
-	return nil
+	return os.Rename(tmp.Name(), cachePath)
 }
 
 func (s *APIV1Service) removeClashSubscriptionCache(id string) error {
@@ -696,33 +701,155 @@ func fetchSubscriptionContent(ctx context.Context, sourceURL string) ([]byte, er
 }
 
 func prepareClashSubscriptionContent(payload []byte, proxyGroup string, include string) ([]byte, error) {
+	root := map[string]any{}
+	if err := yaml.Unmarshal(payload, &root); err != nil {
+		return nil, fmt.Errorf("failed to parse subscription YAML: %w", err)
+	}
+	repaired, err := repairClashProxyReferences(root)
+	if err != nil {
+		return nil, err
+	}
 	keywords := parseIncludeKeywords(include)
-	if len(keywords) == 0 || proxyGroup == "" {
-		var root map[string]any
-		if err := yaml.Unmarshal(payload, &root); err != nil {
-			return nil, fmt.Errorf("failed to parse subscription YAML: %w", err)
+	filter := len(keywords) > 0 && proxyGroup != ""
+	if filter {
+		if err := filterSubscriptionGroups(root, keywords, proxyGroup); err != nil {
+			return nil, err
 		}
+	} else {
 		_, hasProxies := root["proxies"].([]any)
 		_, hasProviders := root["proxy-providers"].(map[string]any)
 		if !hasProxies && !hasProviders {
 			return nil, fmt.Errorf("invalid subscription: missing proxies or proxy-providers")
 		}
+	}
+	dns, _ := root["dns"].(map[string]any)
+	dnsRepaired := repairClashDNS(dns)
+	if !filter && !repaired && !dnsRepaired {
 		return payload, nil
 	}
-	filtered, _, err := filterSubscriptionContent(payload, keywords, proxyGroup)
-	return filtered, err
+	output, err := yaml.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal subscription: %w", err)
+	}
+	return output, nil
 }
 
-func filterSubscriptionContent(payload []byte, includeKeywords []string, groupNames string) ([]byte, int, error) {
-	root := map[string]any{}
-	if err := yaml.Unmarshal(payload, &root); err != nil {
-		return nil, 0, fmt.Errorf("failed to parse subscription YAML: %w", err)
+func repairClashProxyReferences(root map[string]any) (bool, error) {
+	proxies, _ := root["proxies"].([]any)
+	unique := make([]any, 0, len(proxies))
+	byName := make(map[string]map[string]any, len(proxies))
+	for _, raw := range proxies {
+		proxy, _ := raw.(map[string]any)
+		name, _ := proxy["name"].(string)
+		if name != "" {
+			if previous, exists := byName[name]; exists {
+				if !reflect.DeepEqual(previous, proxy) {
+					return false, fmt.Errorf("duplicate proxy %q has conflicting definitions", name)
+				}
+				continue
+			}
+			byName[name] = proxy
+		}
+		unique = append(unique, raw)
+	}
+	changed := len(unique) != len(proxies)
+	if changed {
+		root["proxies"] = unique
 	}
 
+	groups, _ := root["proxy-groups"].([]any)
+	known := getProxyNameSet(groups)
+	for name := range byName {
+		known[name] = struct{}{}
+	}
+	for _, name := range clashBuiltinPolicies {
+		known[name] = struct{}{}
+	}
+	for _, raw := range groups {
+		group, _ := raw.(map[string]any)
+		members, _ := group["proxies"].([]any)
+		valid := make([]any, 0, len(members))
+		hasNonDirect := false
+		for _, member := range members {
+			name, _ := member.(string)
+			if _, exists := known[name]; exists {
+				valid = append(valid, member)
+				hasNonDirect = hasNonDirect || name != "DIRECT"
+			}
+		}
+		if len(valid) == len(members) {
+			continue
+		}
+		switch group["type"] {
+		case "select", "fallback", "url-test", "load-balance":
+		default:
+			return false, fmt.Errorf("proxy group %q has invalid members that cannot be safely removed", group["name"])
+		}
+		if !hasNonDirect {
+			return false, fmt.Errorf("proxy group %q has invalid members and no usable alternative", group["name"])
+		}
+		group["proxies"] = valid
+		changed = true
+	}
+	return changed, nil
+}
+
+func repairClashDNS(dns map[string]any) bool {
+	changed := false
+	for _, key := range []string{"nameserver", "fallback", "proxy-server-nameserver", "direct-nameserver"} {
+		if value, repaired := repairClashDoHEndpoints(dns[key]); repaired {
+			dns[key] = value
+			changed = true
+		}
+	}
+	for _, key := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+		policy, _ := dns[key].(map[string]any)
+		for domain, upstream := range policy {
+			if value, repaired := repairClashDoHEndpoints(upstream); repaired {
+				policy[domain] = value
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func repairClashDoHEndpoints(value any) (any, bool) {
+	switch upstream := value.(type) {
+	case string:
+		endpoint, err := url.Parse(upstream)
+		if err != nil || endpoint.Scheme != "https" || endpoint.User != nil ||
+			(endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") {
+			return value, false
+		}
+		switch strings.ToLower(endpoint.Host) {
+		case "alidns.com":
+			endpoint.Host = "dns.alidns.com"
+		case "dns.alidns.com", "doh.pub", "cloudflare-dns.com", "dns.google":
+		default:
+			return value, false
+		}
+		endpoint.Path = "/dns-query"
+		return endpoint.String(), true
+	case []any:
+		changed := false
+		for i, item := range upstream {
+			if endpoint, repaired := repairClashDoHEndpoints(item); repaired {
+				upstream[i] = endpoint
+				changed = true
+			}
+		}
+		return upstream, changed
+	default:
+		return value, false
+	}
+}
+
+func filterSubscriptionGroups(root map[string]any, includeKeywords []string, groupNames string) error {
 	proxyNames := getProxyNameSet(root["proxies"])
 	proxyGroups, ok := root["proxy-groups"].([]any)
 	if !ok {
-		return nil, 0, fmt.Errorf("invalid subscription: missing proxy-groups")
+		return fmt.Errorf("invalid subscription: missing proxy-groups")
 	}
 
 	policyNames := getProxyNameSet(proxyGroups)
@@ -735,7 +862,7 @@ func filterSubscriptionContent(payload []byte, includeKeywords []string, groupNa
 		name, _ := proxyGroup["name"].(string)
 		groupsByName[name] = proxyGroup
 	}
-	for _, name := range []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"} {
+	for _, name := range clashBuiltinPolicies {
 		policyNames[name] = struct{}{}
 	}
 
@@ -746,7 +873,6 @@ func filterSubscriptionContent(payload []byte, includeKeywords []string, groupNa
 		})
 	}
 	filteredGroups := make(map[string]struct{}, len(requestedGroups))
-	totalMatched := 0
 	for _, groupName := range requestedGroups {
 		groupName = strings.TrimSpace(groupName)
 		if groupName == "" {
@@ -757,27 +883,22 @@ func filterSubscriptionContent(payload []byte, includeKeywords []string, groupNa
 		}
 		proxyGroup, ok := groupsByName[groupName]
 		if !ok {
-			return nil, 0, fmt.Errorf("proxy group %q was not found", groupName)
+			return fmt.Errorf("proxy group %q was not found", groupName)
 		}
 		filteredProxies, matched, hasNodes := filterProxyNameList(proxyGroup["proxies"], proxyNames, policyNames, includeKeywords)
 		if matched == 0 && hasNodes {
-			return nil, 0, fmt.Errorf("no node in proxy group %q matched include keywords", groupName)
+			return fmt.Errorf("no node in proxy group %q matched include keywords", groupName)
 		}
 		if len(filteredProxies) == 0 {
-			return nil, 0, fmt.Errorf("proxy group %q has no usable members after filtering", groupName)
+			return fmt.Errorf("proxy group %q has no usable members after filtering", groupName)
 		}
 		proxyGroup["proxies"] = filteredProxies
 		filteredGroups[groupName] = struct{}{}
-		totalMatched += matched
 	}
 	if len(filteredGroups) == 0 {
-		return nil, 0, fmt.Errorf("no proxy group name was provided")
+		return fmt.Errorf("no proxy group name was provided")
 	}
-	output, err := yaml.Marshal(root)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to marshal filtered subscription: %w", err)
-	}
-	return output, totalMatched, nil
+	return nil
 }
 
 func filterProxyNameList(raw any, proxyNameSet, policyNames map[string]struct{}, includeKeywords []string) ([]string, int, bool) {

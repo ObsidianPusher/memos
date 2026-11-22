@@ -322,7 +322,9 @@ Authorization: Bearer <access_token>
 
 说明：
 - 这组接口返回 YAML 或 JSON。
-- 直接转发接口要求 `source`。保存或更新订阅时，`proxy_group` 填写 YAML 中 `proxy-groups` 的完整组名，多个组名用逗号分隔。`include` 分别匹配各指定组引用的节点名。任一字段省略或留空时，原样返回 YAML。
+- 直接转发接口要求 `source`。保存或更新订阅时，`proxy_group` 填写 YAML 中 `proxy-groups` 的完整组名，多个组名用逗号分隔。`include` 分别匹配各指定组引用的节点名。任一字段省略或留空时，跳过节点过滤。
+- 保存和刷新均会补全已知公共 DoH 根地址的 `/dns-query`，并将 `https://alidns.com` 修正为 `https://dns.alidns.com/dns-query`。修复只作用于订阅已有的 DNS 上游。Clash Verge 的 Merge 配置和客户端 DNS 覆写应在其各自的配置项中维护。
+- 保存和刷新会合并定义相同的同名节点，并在选择、回退、测速和负载均衡组仍有非 `DIRECT` 的有效成员引用时移除失效引用。遇到同名节点定义冲突，或移除失效引用会破坏组的选择时，返回错误。
 - 启用过滤时会移除指定组成员列表中的 `DIRECT`，保留路由规则中的 `DIRECT`。组内存在代理节点时，关键字至少要匹配其中一个节点。过滤后没有可用成员时返回错误。
 - `name` 是订阅标题。返回 YAML 时，`Content-Disposition` 使用该标题生成文件名，并支持中文。
 - 管理接口按当前用户隔离；`GET /api/v1/clash-verge/subscriptions/{id}/config` 不要求登录，持有规则 URL 即可读取。
