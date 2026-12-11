@@ -39,6 +39,7 @@ type Server struct {
 	grpcServer        *grpc.Server
 	grpcBufListener   *bufconn.Listener
 	profiler          *profiler.Profiler
+	apiV1Service      *apiv1.APIV1Service
 	runnerCancelFuncs []context.CancelFunc
 }
 
@@ -96,6 +97,7 @@ func NewServer(ctx context.Context, profile *profilepkg.Profile, store *store.St
 	s.grpcServer = grpcServer
 
 	apiV1Service := apiv1.NewAPIV1Service(s.Secret, profile, store, grpcServer)
+	s.apiV1Service = apiV1Service
 	s.grpcBufListener = bufconn.Listen(1024 * 1024)
 	// Register gRPC gateway as api v1 using in-memory gRPC dialer.
 	gwMux, err := apiV1Service.RegisterGateway(ctx, echoServer, grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
@@ -221,6 +223,9 @@ func (s *Server) Shutdown(ctx context.Context) {
 }
 
 func (s *Server) StartBackgroundRunners(ctx context.Context) {
+	relayContext, relayCancel := context.WithCancel(ctx)
+	s.runnerCancelFuncs = append(s.runnerCancelFuncs, relayCancel)
+	s.apiV1Service.StartRelayTests(relayContext)
 	// Create a separate context for each background runner
 	// This allows us to control cancellation for each runner independently
 	s3Context, s3Cancel := context.WithCancel(ctx)

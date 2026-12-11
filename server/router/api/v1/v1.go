@@ -41,6 +41,7 @@ type APIV1Service struct {
 	Store   *store.Store
 	// clashSubscriptionStore persists clash verge subscription import rules.
 	clashSubscriptionStore *clashVergeSubscriptionStore
+	relayStore             *relayTestStore
 	// runtimeConfigStore persists runtime related configurations such as memory limit.
 	runtimeConfigStore *runtimeConfigStore
 
@@ -54,6 +55,7 @@ func NewAPIV1Service(secret string, profile *profile.Profile, store *store.Store
 		Profile:                profile,
 		Store:                  store,
 		clashSubscriptionStore: newClashVergeSubscriptionStore(filepath.Join(profile.Data, "clash_verge_subscriptions.json")),
+		relayStore:             newRelayTestStore(filepath.Join(profile.Data, "relay_tests.json")),
 		runtimeConfigStore:     newRuntimeConfigStore(filepath.Join(profile.Data, "runtime_config.json")),
 		grpcServer:             grpcServer,
 	}
@@ -147,6 +149,13 @@ func (s *APIV1Service) RegisterGateway(ctx context.Context, echoServer *echo.Ech
 	gwGroup.PATCH("/api/v1/clash-verge/subscriptions/:id", s.updateClashVergeSubscription)
 	gwGroup.DELETE("/api/v1/clash-verge/subscriptions/:id", s.deleteClashVergeSubscription)
 	gwGroup.GET("/api/v1/clash-verge/subscriptions/:id/config", s.getClashVergeSubscriptionConfig)
+	gwGroup.GET("/api/v1/relay-tests", s.listRelayTests)
+	gwGroup.POST("/api/v1/relay-tests", s.createRelayTest)
+	gwGroup.POST("/api/v1/relay-tests/models", s.listRelayModels)
+	gwGroup.PATCH("/api/v1/relay-tests/:id", s.createRelayTest)
+	gwGroup.DELETE("/api/v1/relay-tests/:id", s.deleteRelayTest)
+	gwGroup.POST("/api/v1/relay-tests/:id/run", s.runRelayTest)
+	gwGroup.GET("/api/v1/relay-tests/:id/key", s.getRelayKey)
 	gwGroup.GET("/api/v1/emotions/report", s.getEmotionReport)
 	gwGroup.GET("/api/v1/runtime/memory-limit", s.getRuntimeMemoryLimit)
 	gwGroup.PUT("/api/v1/runtime/memory-limit", s.upsertRuntimeMemoryLimit)

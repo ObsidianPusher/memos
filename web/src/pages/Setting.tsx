@@ -5,6 +5,7 @@ import {
   DatabaseIcon,
   DownloadIcon,
   FilterIcon,
+  GaugeIcon,
   KeyIcon,
   LibraryIcon,
   LucideIcon,
@@ -22,6 +23,7 @@ import MemoRelatedSettings from "@/components/Settings/MemoRelatedSettings";
 import MemoryLimitSection from "@/components/Settings/MemoryLimitSection";
 import MyAccountSection from "@/components/Settings/MyAccountSection";
 import PreferencesSection from "@/components/Settings/PreferencesSection";
+import RelayTestSection from "@/components/Settings/RelayTestSection";
 import SSOSection from "@/components/Settings/SSOSection";
 import SectionMenuItem from "@/components/Settings/SectionMenuItem";
 import StorageSection from "@/components/Settings/StorageSection";
@@ -38,6 +40,7 @@ type SettingSection =
   | "my-account"
   | "preference"
   | "subscription-filter"
+  | "relay-test"
   | "export"
   | "member"
   | "system"
@@ -50,12 +53,13 @@ interface State {
   selectedSection: SettingSection;
 }
 
-const BASIC_SECTIONS: SettingSection[] = ["my-account", "preference", "subscription-filter", "export"];
+const BASIC_SECTIONS: SettingSection[] = ["my-account", "preference", "subscription-filter", "relay-test", "export"];
 const ADMIN_SECTIONS: SettingSection[] = ["member", "system", "memory-limit", "memo-related", "storage", "sso"];
 const SECTION_ICON_MAP: Record<SettingSection, LucideIcon> = {
   "my-account": UserIcon,
   preference: CogIcon,
   "subscription-filter": FilterIcon,
+  "relay-test": GaugeIcon,
   export: DownloadIcon,
   member: UsersIcon,
   system: Settings2Icon,
@@ -169,6 +173,8 @@ const Setting = observer(() => {
               <PreferencesSection />
             ) : state.selectedSection === "subscription-filter" ? (
               <SubscriptionFilterSection />
+            ) : state.selectedSection === "relay-test" ? (
+              <RelayTestSection />
             ) : state.selectedSection === "export" ? (
               <ExportSection />
             ) : state.selectedSection === "member" ? (
