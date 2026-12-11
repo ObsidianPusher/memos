@@ -20,22 +20,102 @@ import (
 	"github.com/usememos/memos/store"
 )
 
+type relayScore struct {
+	TestedAt int64   `json:"tested_at"`
+	Score    float64 `json:"score"`
+	Count    int64   `json:"count,omitempty"`
+}
+
 type relayTest struct {
-	ID              string  `json:"id"`
-	UserID          int32   `json:"user_id"`
-	Name            string  `json:"name"`
-	URL             string  `json:"url"`
-	Key             string  `json:"key,omitempty"`
-	Model           string  `json:"model"`
-	Interval        int64   `json:"interval_seconds"`
-	TestedAt        int64   `json:"tested_at"`
-	LatencyMS       int64   `json:"latency_ms"`
-	FirstTokenMS    int64   `json:"first_token_ms"`
-	TokensPerSecond float64 `json:"tokens_per_second"`
-	OutputTokens    int     `json:"output_tokens"`
-	InputTokens     int     `json:"input_tokens"`
-	Score           float64 `json:"score"`
-	Error           string  `json:"error,omitempty"`
+	History         []relayScore `json:"history,omitempty"`
+	ID              string       `json:"id"`
+	UserID          int32        `json:"user_id"`
+	Name            string       `json:"name"`
+	URL             string       `json:"url"`
+	Key             string       `json:"key,omitempty"`
+	Model           string       `json:"model"`
+	Interval        int64        `json:"interval_seconds"`
+	TestedAt        int64        `json:"tested_at"`
+	LatencyMS       int64        `json:"latency_ms"`
+	FirstTokenMS    int64        `json:"first_token_ms"`
+	TokensPerSecond float64      `json:"tokens_per_second"`
+	OutputTokens    int          `json:"output_tokens"`
+	InputTokens     int          `json:"input_tokens"`
+	Score           float64      `json:"score"`
+	Error           string       `json:"error,omitempty"`
+}
+
+// Retain the rolling week plus at least ten results for infrequently tested relays.
+func (r *relayTest) recordScore(previous *relayTest) {
+	history := append([]relayScore(nil), previous.History...)
+	if len(history) == 0 && previous.TestedAt > 0 {
+		history = append(history, relayScore{TestedAt: previous.TestedAt, Score: previous.Score})
+	}
+	if n := len(history); n > 0 && history[n-1].TestedAt == r.TestedAt && history[n-1].Score == r.Score {
+		if history[n-1].Count == 0 {
+			history[n-1].Count = 1
+		}
+		history[n-1].Count++
+	} else {
+		history = append(history, relayScore{TestedAt: r.TestedAt, Score: r.Score})
+	}
+	retained := make([]relayScore, 0, len(history))
+	remaining := int64(10)
+	for i := len(history) - 1; i >= 0; i-- {
+		sample := history[i]
+		if remaining > 0 || sample.TestedAt >= r.TestedAt-7*86400 {
+			retained = append(retained, sample)
+		}
+		remaining -= sample.count()
+	}
+	for i, j := 0, len(retained)-1; i < j; i, j = i+1, j-1 {
+		retained[i], retained[j] = retained[j], retained[i]
+	}
+	r.History = retained
+}
+
+func (s relayScore) count() int64 {
+	if s.Count > 0 {
+		return s.Count
+	}
+	return 1
+}
+
+func (r *relayTest) averageScores(now int64) (*float64, *float64) {
+	history := r.History
+	if len(history) == 0 && r.TestedAt > 0 {
+		history = []relayScore{{TestedAt: r.TestedAt, Score: r.Score}}
+	}
+	if len(history) == 0 {
+		return nil, nil
+	}
+	var lastSum, weekSum float64
+	var lastCount, weekCount int64
+	for i := len(history) - 1; i >= 0; i-- {
+		sample := history[i]
+		count := sample.count()
+		if lastCount < 10 {
+			n := min(count, 10-lastCount)
+			lastSum += sample.Score * float64(n)
+			lastCount += n
+		}
+		if sample.TestedAt >= now-7*86400 && sample.TestedAt <= now {
+			weekSum += sample.Score * float64(count)
+			weekCount += count
+		}
+	}
+	last := lastSum / float64(lastCount)
+	if weekCount == 0 {
+		return &last, nil
+	}
+	week := weekSum / float64(weekCount)
+	return &last, &week
+}
+
+type relayTestView struct {
+	relayTest
+	Last10AverageScore *float64 `json:"last_10_average_score"`
+	WeekAverageScore   *float64 `json:"week_average_score"`
 }
 
 type relayInput struct {
@@ -199,12 +279,15 @@ func (s *APIV1Service) listRelayTests(c echo.Context) error {
 	if err := s.relayStore.load(); err != nil {
 		return echo.NewHTTPError(500, "failed to load relay tests")
 	}
-	items := []relayTest{}
+	items := []relayTestView{}
+	now := time.Now().Unix()
 	for _, item := range s.relayStore.items {
 		if item.UserID == uid {
 			copy := *item
 			copy.Key = ""
-			items = append(items, copy)
+			last10, week := item.averageScores(now)
+			copy.History = nil
+			items = append(items, relayTestView{copy, last10, week})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -281,6 +364,7 @@ func (s *APIV1Service) createRelayTest(c echo.Context) error {
 			item.OutputTokens = previous.OutputTokens
 			item.Score = previous.Score
 			item.Error = previous.Error
+			item.History = previous.History
 		}
 	} else {
 		count := 0
@@ -424,6 +508,7 @@ func (s *APIV1Service) executeRelayTest(ctx context.Context, id string, uid int3
 	delete(st.running, id)
 	if st.items[id] != nil {
 		old := st.items[id]
+		result.recordScore(old)
 		st.items[id] = &result
 		if err := st.save(); err != nil {
 			st.items[id] = old
@@ -448,7 +533,7 @@ func probeRelayWithClient(ctx context.Context, result *relayTest, client *http.C
 	result.InputTokens = 0
 	result.Score = 0
 	result.Error = "test failed"
-	payload, _ := json.Marshal(map[string]any{"model": result.Model, "instructions": "Answer briefly.", "input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Count from 1 to 8."}}}}, "stream": true, "store": false, "max_output_tokens": 32})
+	payload, _ := json.Marshal(map[string]any{"model": result.Model, "input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Count from 1 to 3."}}}}, "stream": true, "store": false, "max_output_tokens": 32})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, result.URL+"/responses", bytes.NewReader(payload))
 	if err != nil {
 		return
@@ -519,11 +604,13 @@ func probeRelayWithClient(ctx context.Context, result *relayTest, client *http.C
 		result.Error = "incomplete response or missing token usage"
 		return
 	}
-	// First chunks can contain multiple tokens. Use observable end-to-end throughput
-	// rather than assuming that the first chunk contains exactly one token.
-	if last.Sub(first) >= 10*time.Millisecond {
-		result.TokensPerSecond = float64(result.OutputTokens-reasoningTokens) / last.Sub(start).Seconds()
+	// End-to-end throughput includes the wait for the first chunk and works even
+	// when a relay buffers the entire text into a single chunk.
+	elapsed := last.Sub(start)
+	if elapsed <= 0 {
+		elapsed = time.Nanosecond
 	}
+	result.TokensPerSecond = float64(result.OutputTokens-reasoningTokens) / elapsed.Seconds()
 	// 40 points for time to first token, 60 for output throughput.
 	result.Score = 40/(1+float64(result.FirstTokenMS)/1000) + 60*result.TokensPerSecond/(result.TokensPerSecond+30)
 	result.Error = ""

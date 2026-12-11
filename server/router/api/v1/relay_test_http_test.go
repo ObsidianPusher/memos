@@ -39,6 +39,10 @@ func TestRelayProbe(t *testing.T) {
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 				require.Equal(t, float64(32), body["max_output_tokens"])
 				require.Equal(t, false, body["store"])
+				require.NotContains(t, body, "instructions")
+				encoded, err := json.Marshal(body["input"])
+				require.NoError(t, err)
+				require.Contains(t, string(encoded), "1 to 3")
 				require.IsType(t, []any{}, body["input"])
 				w.WriteHeader(tt.status)
 				if tt.status != 200 {
@@ -138,6 +142,14 @@ func TestRelayOwnershipAndDuplicateTest(t *testing.T) {
 		require.NoError(t, s.executeRelayTest(context.Background(), "test", 7, false))
 		require.NotEmpty(t, st.items["test"].Error)
 	}
+	var samples int64
+	for _, sample := range st.items["test"].History {
+		samples += sample.count()
+	}
+	require.Equal(t, int64(3), samples) // Legacy result plus two failed probes.
+	last10, week := st.items["test"].averageScores(time.Now().Unix())
+	require.Zero(t, *last10)
+	require.Zero(t, *week)
 	// A stale scheduler snapshot must not generate after scheduling is disabled or delayed.
 	st.items["test"].Interval = 0
 	require.NoError(t, s.executeRelayTest(context.Background(), "test", 7, true))
@@ -154,6 +166,25 @@ func TestRelayKeyOnlyReturnedToOwner(t *testing.T) {
 	s.relayStore.loaded = true
 	s.relayStore.items["mine"] = &relayTest{ID: "mine", UserID: user.ID, Key: "stored-token"}
 	s.relayStore.items["other"] = &relayTest{ID: "other", UserID: user.ID + 1, Key: "other-token"}
+	s.relayStore.items["mine"].TestedAt = time.Now().Unix()
+	s.relayStore.items["mine"].Score = 70
+	s.relayStore.items["mine"].History = []relayScore{
+		{TestedAt: time.Now().Unix() - 60, Score: 0},
+		{TestedAt: time.Now().Unix(), Score: 70},
+	}
+	request := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	request.Header.Set("Authorization", "Bearer "+token)
+	recorder := httptest.NewRecorder()
+	require.NoError(t, s.listRelayTests(echo.New().NewContext(request, recorder)))
+	var listing struct {
+		Relays []map[string]any `json:"relays"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &listing))
+	require.Len(t, listing.Relays, 1)
+	require.Equal(t, 35.0, listing.Relays[0]["last_10_average_score"])
+	require.Equal(t, 35.0, listing.Relays[0]["week_average_score"])
+	require.NotContains(t, listing.Relays[0], "history")
+	require.NotContains(t, listing.Relays[0], "key")
 	for _, id := range []string{"mine", "other", "missing"} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
@@ -186,15 +217,17 @@ func TestRelayClientRejectsPrivateTargetsAndRedirects(t *testing.T) {
 	require.ErrorIs(t, client.CheckRedirect(nil, nil), http.ErrUseLastResponse)
 }
 
-func TestRelayBufferedOutputDoesNotClaimThroughput(t *testing.T) {
+func TestRelaySingleChunkReportsEndToEndSpeed(t *testing.T) {
 	client := &http.Client{Transport: relayRoundTripper(func(*http.Request) (*http.Response, error) {
+		time.Sleep(50 * time.Millisecond)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"123\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":3}}}\n\n"))}, nil
 	})}
 	result := relayTest{URL: "https://example.com/v1"}
 	probeRelayWithClient(context.Background(), &result, client)
 	require.Empty(t, result.Error)
-	require.Zero(t, result.TokensPerSecond)
-	require.LessOrEqual(t, result.Score, float64(40))
+	require.Greater(t, result.TokensPerSecond, float64(0))
+	require.LessOrEqual(t, result.TokensPerSecond, float64(60))
+	require.Greater(t, result.Score, float64(40))
 }
 
 type relayRoundTripper func(*http.Request) (*http.Response, error)
@@ -247,3 +280,68 @@ func TestRelayMultiTokenFirstChunkUsesEndToEndSpeed(t *testing.T) {
 }
 
 func (f relayRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRelayScoreHistoryWindowsAndPersistence(t *testing.T) {
+	now := time.Now().Unix()
+	previous := &relayTest{ID: "test", TestedAt: now - 8*86400, Score: 80}
+	result := &relayTest{ID: "test", TestedAt: now, Score: 0, Error: "failed"}
+	result.recordScore(previous)
+	last10, week := result.averageScores(now)
+	require.Equal(t, 40.0, *last10)
+	require.Zero(t, *week)
+	for i := range 10 {
+		previous = result
+		result = &relayTest{ID: "test", TestedAt: now + int64(i+1), Score: 60}
+		result.recordScore(previous)
+	}
+	last10, week = result.averageScores(now + 10)
+	require.Equal(t, 60.0, *last10)
+	require.InDelta(t, 600.0/11, *week, 0.0001)
+	require.Len(t, result.History, 11)
+	st := newRelayTestStore(filepath.Join(t.TempDir(), "relays.json"))
+	st.items["test"] = result
+	require.NoError(t, st.save())
+	loaded := newRelayTestStore(st.path)
+	require.NoError(t, loaded.load())
+	last10, week = loaded.items["test"].averageScores(now + 10)
+	require.Equal(t, 60.0, *last10)
+	require.InDelta(t, 600.0/11, *week, 0.0001)
+	_, week = result.averageScores(now + 8*86400)
+	require.Nil(t, week)
+}
+
+func TestRelayScoreAveragesEmptyLegacyAndWeekBoundary(t *testing.T) {
+	now := time.Now().Unix()
+	empty := &relayTest{}
+	last10, week := empty.averageScores(now)
+	require.Nil(t, last10)
+	require.Nil(t, week)
+	legacy := &relayTest{TestedAt: now, Score: 75}
+	last10, week = legacy.averageScores(now)
+	require.Equal(t, 75.0, *last10)
+	require.Equal(t, 75.0, *week)
+	item := &relayTest{History: []relayScore{
+		{TestedAt: now - 7*86400 - 1, Score: 100},
+		{TestedAt: now - 7*86400, Score: 20},
+		{TestedAt: now, Score: 40},
+	}}
+	last10, week = item.averageScores(now)
+	require.InDelta(t, 160.0/3, *last10, 0.0001)
+	require.Equal(t, 30.0, *week)
+}
+
+func TestRelayRepeatedFailuresInSameSecondStayCompactAndCounted(t *testing.T) {
+	now := time.Now().Unix()
+	item := &relayTest{}
+	for i := 0; i < 100; i++ {
+		next := &relayTest{TestedAt: now, Score: 0}
+		next.recordScore(item)
+		item = next
+	}
+	require.LessOrEqual(t, len(item.History), 2)
+	next := &relayTest{TestedAt: now, Score: 100}
+	next.recordScore(item)
+	last, week := next.averageScores(now)
+	require.InDelta(t, 10, *last, 0.0001)
+	require.InDelta(t, 100.0/101, *week, 0.0001)
+}

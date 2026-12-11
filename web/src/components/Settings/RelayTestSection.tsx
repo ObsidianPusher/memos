@@ -6,7 +6,18 @@ import { toast } from "react-hot-toast";
 import { useTranslate } from "@/utils/i18n";
 
 const endpoint = `${import.meta.env.VITE_API_ENDPOINT ?? window.location.origin}/api/v1/relay-tests`;
-const columns = ["ranking", "model", "score", "latency", "speed", "usage", "last-test", "actions"] as const;
+const columns = [
+  "ranking",
+  "model",
+  "score",
+  "last-10-average",
+  "week-average",
+  "latency",
+  "speed",
+  "usage",
+  "last-test",
+  "actions",
+] as const;
 interface Relay {
   id: string;
   name: string;
@@ -20,6 +31,8 @@ interface Relay {
   input_tokens: number;
   output_tokens: number;
   score: number;
+  last_10_average_score: number | null;
+  week_average_score: number | null;
   error?: string;
 }
 
@@ -243,6 +256,8 @@ export default function RelayTestSection() {
                 </td>
                 <td className="pr-3">{relay.model}</td>
                 <td className="pr-3">{relay.tested_at ? relay.score.toFixed(1) : "—"}</td>
+                <td className="pr-3">{relay.last_10_average_score?.toFixed(1) ?? "—"}</td>
+                <td className="pr-3">{relay.week_average_score?.toFixed(1) ?? "—"}</td>
                 <td className="pr-3">{relay.tested_at && !relay.error ? `${relay.latency_ms} / ${relay.first_token_ms} ms` : "—"}</td>
                 <td className="pr-3">
                   {relay.tested_at && !relay.error && relay.tokens_per_second > 0 ? `${relay.tokens_per_second.toFixed(1)} token/s` : "—"}
